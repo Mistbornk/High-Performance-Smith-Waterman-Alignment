@@ -40,8 +40,9 @@ sw-bench ─┬─ striped / scalar：sw::parallel_for 對每個 task 呼叫 <ba
 - 每個 backend 是一組 free function：`sw::<backend>::align(ref, query, scoring)` 與
   `::score(...)`。scratch 是 `thread_local`，多個 thread 可同時呼叫。
 - `--score-only`：改呼叫 `score()`，不配置、不寫 trace，結果的 CIGAR 為空。
-- `sw::parallel_for(n, threads, body)`：呼叫端 thread 也是 worker；task 以 16 筆為一個
-  chunk 動態分配；第一個例外會停止剩下的工作並重新丟出。
+- `sw::parallel_for(n, threads, body)`：呼叫端 thread 也是 worker；task 以 chunk
+  動態分配（最多 16 筆，task 少時會縮小，讓少量長序列也能分給所有 thread）；第一個例外會停止
+  剩下的工作並重新丟出。系統拒絕建立 thread 時，由已啟動的 thread 做完。
 
 ## sw-bench
 
@@ -80,7 +81,7 @@ python3 scripts/run_benchmarks.py --bench build/sw-bench \
 - `gen_dataset.py`：query 由同 index 的 reference 加上 substitution 與短 indel 產生；
   固定 seed 可重現；輸出目錄已存在時拒絕寫入。`meta.json` 記錄參數與 zip cells。
 - `run_benchmarks.py`：掃 dataset × backend × threads（cuda 只跑 threads=1）。
-  輸出 `results.csv`、`metadata.json`（git commit/dirty、CPU、GPU、CMake 設定、每個指令）
+  輸出 `results.csv`（每跑完一筆就寫入，中斷時保留已完成的結果）、`metadata.json`（git commit/dirty、CPU、GPU、CMake 設定、每個指令）
   與 `logs/`。exit 77 記為 skipped；同一 dataset 各 backend 的 `score_checksum`
   不一致時列為 `score_mismatches` 並以非 0 結束。
 
@@ -99,6 +100,8 @@ python3 scripts/run_benchmarks.py --bench build/sw-bench \
   與自己配對。空序列的 task 不進 kernel（分數是一個 gap）。
 - `Batch` 建構時上傳 `SequenceSet::data()/offsets()`（`setup_s`）；`score()` 同步回傳。
   邊界 scratch 依 warp slot 配置（256 MB 預算內盡量多開 warp），task 用 grid-stride 分配。
+- 每個 warp slot 的 scratch 大小取決於該次 launch 最長的 reference，所以 task 也依 reference 長度
+  分組（`≤ 8192`、`≤ 65536`、其餘），避免一條很長的 reference 拖慢所有短序列。
 - 參數（RTX 3090 掃描的結果，`regs` 不指定時生效）：依 query 長度 m 選 R：`m ≤ 64 → 2`、`≤ 128 → 4`、
   `≤ 1024 → 8`、其餘 `16`；每個 block 4 個 warp（128 threads）。交界點落在 stripe 寬度（`32 * R` 欄），
   最佳 R 是剛好能用一個 stripe 蓋住 query 的最小值；R=8 與 R=16 在 400–2000 欄之間差距在雜訊內。
