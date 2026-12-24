@@ -446,9 +446,10 @@ void Batch::score(Scoring p, std::vector<std::int32_t>& out, int regs) {
   };
   std::vector<Launch> launches;
   for (const auto& by_query : d.groups) {
-    Launch whole{by_query[0].begin, 0, 1, regs};
+    Launch whole{0, 0, 1, regs};
     for (std::size_t b = 0; b < bucket_count; ++b) {
       const auto& g = by_query[b];
+      if (!whole.count) whole.first = g.begin;  // An empty group has no valid begin.
       whole.count += g.count;
       whole.rows = std::max(whole.rows, g.max_ref);
       if (!regs && g.count)

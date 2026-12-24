@@ -18,13 +18,17 @@ sw::io::SequenceSet random_set(std::mt19937& rng, const std::vector<std::size_t>
 
 // Every task's score must equal sw::scalar's, for every register tile width, on one reused Batch.
 void check_workload(const sw::Workload& workload, sw::Scoring p) {
+  std::vector<std::int32_t> expected;
+  for (std::size_t i = 0; i < workload.size(); ++i)
+    expected.push_back(sw::scalar::score(workload.reference(i), workload.query(i), p));
   sw::cuda::Batch batch(workload);
   std::vector<std::int32_t> scores(3);  // Stale content must be replaced.
   for (int regs : {0, 1, 2, 4, 8, 16}) {
+    // Leave other scores on the device first: a task the next run skips must not pass
+    // because an earlier run already stored its correct score.
+    batch.score({4, -3, -7, -2}, scores);
     batch.score(p, scores, regs);
-    CHECK(scores.size() == workload.size());
-    for (std::size_t i = 0; i < workload.size(); ++i)
-      CHECK(scores[i] == sw::scalar::score(workload.reference(i), workload.query(i), p));
+    CHECK(scores == expected);
   }
 }
 } // namespace
@@ -71,6 +75,9 @@ int main() {
     }
     check_workload(sw::Workload(random_set(rng, {50, 8193, 0, 300, 70000, 300}),
                                 random_set(rng, {40, 200, 0, 90, 200, 1100}), sw::Pairing::all_vs_all), {});
+    // Long references that only meet queries above the first length bucket.
+    check_workload(sw::Workload(random_set(rng, {300, 400, 9000, 10000, 70000}),
+                                random_set(rng, {300, 300, 300, 1500, 100}), sw::Pairing::zip), {});
     // Similar sequences, where long diagonals and gaps dominate.
     const auto base = sw::encode_sequence(std::string(600, 'A') + std::string(300, 'C') + std::string(600, 'G'));
     sw::io::SequenceSet r, q;
