@@ -49,7 +49,8 @@ namespace sw {
 // zip:        task i = (reference i, query i); both sets must have equal size.
 // all_vs_all: every query against every reference, query-major like a database
 //             search (CUDASW4): task i = (reference i % R, query i / R).
-// Tasks are computed, not materialized, so a large all_vs_all costs no memory.
+// Tasks are computed, not materialized, so the workload itself costs no memory per task.
+// Scores do, and sw::cuda::Batch also keeps one sorted task number per task.
 enum class Pairing { zip, all_vs_all };
 const char* pairing_name(Pairing pairing) noexcept;
 

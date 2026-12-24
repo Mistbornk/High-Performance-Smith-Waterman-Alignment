@@ -1,11 +1,13 @@
+#include "limits.hpp"
 #include <sw/io.hpp>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cstdint>
+#include <numeric>
 #include <stdexcept>
 #include <string>
-#include <utility>
+#include <tuple>
 #include <vector>
 
 // Ported from the earlier Biovoltron SmithWatermanCuda kernel, changed to global
@@ -27,6 +29,25 @@ struct Bucket {
 };
 constexpr Bucket buckets[] = {{64, 2}, {128, 4}, {1024, 8}, {SIZE_MAX, 16}};
 constexpr std::size_t bucket_count = sizeof(buckets) / sizeof(buckets[0]);
+
+// Every warp slot needs edge scratch for the longest reference of its launch. Tasks are
+// therefore also grouped by reference length, so one very long reference does not shrink the
+// number of concurrent warps for all the short ones. The scratch budget fits 4096 warps at the
+// first limit and 512 at the second.
+constexpr std::size_t scratch_budget = std::size_t(256) << 20;  // bytes
+constexpr std::size_t ref_classes[] = {8192, 65536, SIZE_MAX};
+constexpr std::size_t ref_class_count = sizeof(ref_classes) / sizeof(ref_classes[0]);
+
+std::size_t ref_class(std::size_t n) {
+  std::size_t c = 0;
+  while (n > ref_classes[c]) ++c;
+  return c;
+}
+std::size_t query_bucket(std::size_t m) {
+  std::size_t b = 0;
+  while (m > buckets[b].max_query) ++b;
+  return b;
+}
 
 void check(cudaError_t e, const char* what) {
   if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
@@ -305,6 +326,7 @@ const char* unavailable_reason() noexcept {
     if (count == 0) return "no CUDA device available";
     int* device = nullptr;
     int host = -1;
+    cudaGetLastError();  // Drop an error left behind by the caller's own CUDA code.
     if (const auto e = cudaMalloc(&device, sizeof(int)); e != cudaSuccess) return cudaGetErrorString(e);
     probe_kernel<<<1, 1>>>(device);
     auto e = cudaGetLastError();  // e.g. no kernel image for this GPU's architecture
@@ -321,8 +343,13 @@ struct Batch::Impl {
   DeviceBuffer<std::size_t> ref_offsets, query_offsets;
   DeviceBuffer<__half2> temp;               // Edge scratch of every warp slot.
   DeviceBuffer<int> scores;
-  DeviceBuffer<std::size_t> order;          // Task numbers: grouped by bucket, longest first.
-  std::size_t bucket_begin[bucket_count + 1] = {};  // Bucket b is order[bucket_begin[b], bucket_begin[b+1]).
+  // Task numbers, grouped by reference class, then by query bucket, longest first.
+  // groups[c][b] is the range order[begin, begin + count).
+  struct Group {
+    std::size_t begin = 0, count = 0, max_ref = 0;
+  };
+  DeviceBuffer<std::size_t> order;
+  Group groups[ref_class_count][bucket_count];
   std::size_t tasks = 0, reference_count = 0, max_ref = 0, max_query = 0;
   bool zip = true;
 };
@@ -332,9 +359,7 @@ Batch::Batch(const Workload& workload) : impl_(new Impl) {
   auto& d = *impl_;
   const auto& refs = workload.references();
   const auto& queries = workload.queries();
-  for (const auto* set : {&refs, &queries})
-    for (std::size_t i = 0; i < set->total_bases(); ++i)
-      if (set->data()[i] < 0 || set->data()[i] > 4) throw std::invalid_argument("Encoded DNA must contain 0..4");
+  for (const auto* set : {&refs, &queries}) detail::require_encoded({set->data(), set->total_bases()});
   d.tasks = workload.size();
   d.reference_count = refs.size();
   d.max_ref = refs.max_length();
@@ -346,26 +371,49 @@ Batch::Batch(const Workload& workload) : impl_(new Impl) {
   d.query_offsets.upload(queries.offsets().data(), queries.offsets().size());
   d.scores.resize(d.tasks);
 
-  // Group tasks by query length. Inside a group sort by (m, n), longest first: the kernel
+  // Group tasks by length. Inside a group sort by (m, n), longest first: the kernel
   // scores neighbours order[2g], order[2g + 1] together, so neighbours of similar shape waste
   // the least padding, and the grid-stride loop ends with small tasks so warps finish together.
-  std::vector<std::size_t> order(d.tasks), n_len(d.tasks), m_len(d.tasks), bucket(d.tasks);
-  for (std::size_t t = 0; t < d.tasks; ++t) {
-    const auto [r, q] = d.zip ? std::pair{t, t} : std::pair{t % d.reference_count, t / d.reference_count};
-    const std::size_t n = refs.offsets()[r + 1] - refs.offsets()[r];
-    const std::size_t m = queries.offsets()[q + 1] - queries.offsets()[q];
-    std::size_t b = 0;
-    while (m > buckets[b].max_query) ++b;
-    order[t] = t, n_len[t] = n, m_len[t] = m, bucket[t] = b;
-    ++d.bucket_begin[b + 1];
+  std::vector<std::size_t> order;
+  if (d.zip) {
+    order.resize(d.tasks);
+    std::iota(order.begin(), order.end(), std::size_t(0));
+    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+      const auto na = refs[a].size(), nb = refs[b].size();
+      const auto ma = queries[a].size(), mb = queries[b].size();
+      return std::tuple(ref_class(na), query_bucket(ma), mb, nb, a) <
+             std::tuple(ref_class(nb), query_bucket(mb), ma, na, b);
+    });
+  } else if (d.tasks) {
+    // There can be far more tasks than sequences, so sort the two sets and emit the tasks in
+    // order: for each reference class, for each query length, references longest first.
+    std::vector<std::size_t> r(refs.size()), q(queries.size());
+    std::iota(r.begin(), r.end(), std::size_t(0));
+    std::iota(q.begin(), q.end(), std::size_t(0));
+    std::sort(r.begin(), r.end(), [&](std::size_t a, std::size_t b) {
+      const auto x = refs[a].size(), y = refs[b].size();
+      return std::tuple(ref_class(x), y, a) < std::tuple(ref_class(y), x, b);
+    });
+    std::sort(q.begin(), q.end(), [&](std::size_t a, std::size_t b) {
+      const auto x = queries[a].size(), y = queries[b].size();
+      return std::tuple(query_bucket(x), y, a) < std::tuple(query_bucket(y), x, b);
+    });
+    order.reserve(d.tasks);
+    for (std::size_t r0 = 0, r1 = 0; r0 < r.size(); r0 = r1) {
+      while (r1 < r.size() && ref_class(refs[r[r1]].size()) == ref_class(refs[r[r0]].size())) ++r1;
+      for (std::size_t q0 = 0, q1 = 0; q0 < q.size(); q0 = q1) {
+        while (q1 < q.size() && queries[q[q1]].size() == queries[q[q0]].size()) ++q1;
+        for (auto i = r0; i < r1; ++i)
+          for (auto j = q0; j < q1; ++j) order.push_back(q[j] * d.reference_count + r[i]);
+      }
+    }
   }
-  for (std::size_t b = 0; b < bucket_count; ++b) d.bucket_begin[b + 1] += d.bucket_begin[b];
-  std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-    if (bucket[a] != bucket[b]) return bucket[a] < bucket[b];
-    if (m_len[a] != m_len[b]) return m_len[a] > m_len[b];
-    if (n_len[a] != n_len[b]) return n_len[a] > n_len[b];
-    return a < b;
-  });
+  for (std::size_t i = 0; i < d.tasks; ++i) {
+    const auto n = workload.reference(order[i]).size(), m = workload.query(order[i]).size();
+    auto& group = d.groups[ref_class(n)][query_bucket(m)];
+    if (!group.count++) group.begin = i;
+    group.max_ref = std::max(group.max_ref, n);
+  }
   d.order.upload(order.data(), order.size());
 }
 
@@ -377,48 +425,49 @@ void Batch::score(Scoring p, std::vector<std::int32_t>& out, int regs) {
     throw std::invalid_argument("Requires gap_open<=gap_extend<=0");
   // The kernel computes in half precision, which is exact only for small scoring values.
   if (!fits_half(p)) throw std::length_error("Scoring exceeds the half2 range of the cuda backend");
-  // Same int32 headroom rule as sw::scalar, applied to the longest pair.
-  const std::int64_t magnitude = std::max({std::int64_t(p.match), -std::int64_t(p.mismatch),
-      -std::int64_t(p.gap_open), -std::int64_t(p.gap_extend), std::int64_t(1)});
-  const auto limit = static_cast<std::size_t>(INT32_MAX / (4 * magnitude));
-  if (d.max_ref > limit || d.max_query > limit - d.max_ref)
-    throw std::length_error("Alignment exceeds cuda score range");
+  detail::require_int32_scores(d.max_ref, d.max_query, p, "cuda");  // Applied to the longest pair.
   out.resize(d.tasks);
   if (!d.tasks) return;
 
   if (regs != 0 && regs != 1 && regs != 2 && regs != 4 && regs != 8 && regs != 16)
     throw std::invalid_argument("regs must be 0, 1, 2, 4, 8 or 16");
 
-  // A fixed regs runs everything in one launch; 0 runs one launch per length bucket.
+  // One launch per reference class (fixed regs), or per class and query bucket (regs == 0).
   struct Launch {
-    std::size_t first, count;
+    std::size_t first, count, rows;
     int regs;
+    // As many concurrent warps as the edge-scratch budget allows. A warp scores two tasks
+    // at once, so a launch needs one warp per pair of tasks.
+    std::size_t blocks() const {
+      const auto fit = std::max<std::size_t>(1, scratch_budget / (2 * rows * sizeof(__half2)));
+      return (std::min((count + 1) / 2, fit) + warps_per_block - 1) / warps_per_block;
+    }
+    std::size_t scratch() const { return blocks() * warps_per_block * 2 * rows; }
   };
   std::vector<Launch> launches;
-  if (regs) launches.push_back({0, d.tasks, regs});
-  else
-    for (std::size_t b = 0; b < bucket_count; ++b)
-      if (const auto count = d.bucket_begin[b + 1] - d.bucket_begin[b])
-        launches.push_back({d.bucket_begin[b], count, buckets[b].regs});
-
-  // As many concurrent warps as the edge-scratch budget allows; the launches share it.
-  constexpr std::size_t budget = std::size_t(256) << 20;
-  const std::size_t rows = std::max<std::size_t>(1, d.max_ref);
-  const auto fit = std::max<std::size_t>(1, budget / (2 * rows * sizeof(__half2)));
-  // A warp scores two tasks at once, so a launch needs one warp per pair of tasks.
-  auto blocks_for = [&](std::size_t count) {
-    return (std::min((count + 1) / 2, fit) + warps_per_block - 1) / warps_per_block;
-  };
-  std::size_t max_blocks = 0;
-  for (const auto& l : launches) max_blocks = std::max(max_blocks, blocks_for(l.count));
-  d.temp.resize(max_blocks * warps_per_block * 2 * rows);
+  for (const auto& by_query : d.groups) {
+    Launch whole{by_query[0].begin, 0, 1, regs};
+    for (std::size_t b = 0; b < bucket_count; ++b) {
+      const auto& g = by_query[b];
+      whole.count += g.count;
+      whole.rows = std::max(whole.rows, g.max_ref);
+      if (!regs && g.count)
+        launches.push_back({g.begin, g.count, std::max<std::size_t>(1, g.max_ref), buckets[b].regs});
+    }
+    if (regs && whole.count) launches.push_back(whole);
+  }
+  // The launches run one after another and share the scratch.
+  std::size_t scratch = 0;
+  for (const auto& l : launches) scratch = std::max(scratch, l.scratch());
+  d.temp.resize(scratch);
+  cudaGetLastError();  // Drop an older error, so the checks below only see these launches.
 
   for (const auto& l : launches) {
     auto launch = [&](auto kernel) {
-      kernel<<<unsigned(blocks_for(l.count)), warps_per_block * warp_size>>>(
+      kernel<<<unsigned(l.blocks()), warps_per_block * warp_size>>>(
           DeviceSet{d.ref_data.data(), d.ref_offsets.data()},
           DeviceSet{d.query_data.data(), d.query_offsets.data()},
-          d.order.data() + l.first, l.count, d.reference_count, d.zip, p, d.temp.data(), rows,
+          d.order.data() + l.first, l.count, d.reference_count, d.zip, p, d.temp.data(), l.rows,
           d.scores.data());
     };
     switch (l.regs) {
@@ -428,8 +477,8 @@ void Batch::score(Scoring p, std::vector<std::int32_t>& out, int regs) {
       case 8: launch(score_kernel<8>); break;
       default: launch(score_kernel<16>); break;
     }
+    check(cudaGetLastError(), "score_kernel launch");
   }
-  check(cudaGetLastError(), "score_kernel launch");
   check(cudaMemcpy(out.data(), d.scores.data(), d.tasks * sizeof(int), cudaMemcpyDeviceToHost),
         "score_kernel");
 }
