@@ -2,7 +2,7 @@
 """Sweep sw-bench over backends x thread counts x datasets and collect one CSV.
 
 Output directory (new, never overwritten):
-  results.csv    one row per run (sw-bench columns + dataset)
+  results.csv    one row per run (sw-bench columns + dataset), written as runs finish
   metadata.json  git revision, host CPU/GPU, build configuration, exact commands
   logs/          stderr of every run
 
@@ -86,6 +86,64 @@ def host_metadata(build):
     }
 
 
+def save_metadata(out, metadata):
+    (out / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
+
+
+def append_row(path, row):
+    """Write each row as soon as it exists, so an interrupted sweep keeps its results."""
+    fields = ["dataset"] + [k for k in row if k != "dataset"]
+    new = not path.exists()
+    with path.open("a", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
+        if new:
+            writer.writeheader()
+        writer.writerow(row)
+
+
+def find_mismatches(datasets, rows):
+    mismatches = []
+    for dataset in datasets:
+        sums = {(r["backend"], r["threads"]): r["score_checksum"] for r in rows if r["dataset"] == dataset.name}
+        if len(set(sums.values())) > 1:
+            mismatches.append({"dataset": dataset.name, "checksums": {f"{b}/t{t}": c for (b, t), c in sums.items()}})
+    return mismatches
+
+
+def sweep(args, backends, threads, metadata, rows):
+    """Run every combination; appends to rows and to the lists in metadata."""
+    for dataset in args.dataset:
+        for backend in backends:
+            for t in ([1] if backend in DEVICE_BACKENDS else threads):
+                label = f"{dataset.name}/{backend}/t{t}"
+                cmd = [str(args.bench), "--backend", backend, "--threads", str(t),
+                       "--reference", str(dataset / "reference.fa"), "--query", str(dataset / "query.fa"),
+                       "--pairing", args.pairing, "--scoring", args.scoring,
+                       "--warmup", str(args.warmup), "--repetitions", str(args.repetitions),
+                       "--label", label]
+                if args.score_only:
+                    cmd.append("--score-only")
+                metadata["commands"].append(cmd)
+                print(f"[run] {label}", file=sys.stderr, flush=True)
+                proc = subprocess.run(cmd, capture_output=True, text=True)
+                log = args.out / "logs" / (label.replace("/", "_") + ".log")
+                log.write_text(proc.stderr)
+                if proc.returncode == SKIP:
+                    metadata["skipped"].append(label)
+                    print(f"  skipped: {proc.stderr.strip()}", file=sys.stderr)
+                    break  # remaining thread counts would be skipped too
+                if proc.returncode != 0:
+                    metadata["failed"].append(label)
+                    print(f"  FAILED ({proc.returncode}): {proc.stderr.strip()}", file=sys.stderr)
+                    continue
+                row = next(csv.DictReader(io.StringIO(proc.stdout)))
+                row["dataset"] = dataset.name
+                append_row(args.out / "results.csv", row)
+                rows.append(row)
+                print(f"  {float(row['median_s']):.4f} s  {float(row['gcups_median']):.3f} GCUPS",
+                      file=sys.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -113,6 +171,11 @@ def main():
             if not (dataset / name).is_file():
                 parser.error(f"missing {dataset / name}")
 
+    # Labels, logs and the checksum comparison identify a dataset by its directory name.
+    names = [dataset.name for dataset in args.dataset]
+    if len(set(names)) != len(names):
+        parser.error("--dataset directories must have distinct names")
+
     args.out.mkdir(parents=True, exist_ok=False)
     (args.out / "logs").mkdir()
     metadata = host_metadata(args.bench.parent)
@@ -122,53 +185,21 @@ def main():
               file=sys.stderr)
     metadata["commands"] = []
     rows, skipped, failed = [], [], []
-    for dataset in args.dataset:
-        for backend in backends:
-            for t in ([1] if backend in DEVICE_BACKENDS else threads):
-                label = f"{dataset.name}/{backend}/t{t}"
-                cmd = [str(args.bench), "--backend", backend, "--threads", str(t),
-                       "--reference", str(dataset / "reference.fa"), "--query", str(dataset / "query.fa"),
-                       "--pairing", args.pairing, "--scoring", args.scoring,
-                       "--warmup", str(args.warmup), "--repetitions", str(args.repetitions),
-                       "--label", label]
-                if args.score_only:
-                    cmd.append("--score-only")
-                metadata["commands"].append(cmd)
-                print(f"[run] {label}", file=sys.stderr, flush=True)
-                proc = subprocess.run(cmd, capture_output=True, text=True)
-                log = args.out / "logs" / (label.replace("/", "_") + ".log")
-                log.write_text(proc.stderr)
-                if proc.returncode == SKIP:
-                    skipped.append(label)
-                    print(f"  skipped: {proc.stderr.strip()}", file=sys.stderr)
-                    break  # remaining thread counts would be skipped too
-                if proc.returncode != 0:
-                    failed.append(label)
-                    print(f"  FAILED ({proc.returncode}): {proc.stderr.strip()}", file=sys.stderr)
-                    continue
-                row = next(csv.DictReader(io.StringIO(proc.stdout)))
-                row["dataset"] = dataset.name
-                rows.append(row)
-                print(f"  {float(row['median_s']):.4f} s  {float(row['gcups_median']):.3f} GCUPS",
-                      file=sys.stderr)
-
     metadata["skipped"], metadata["failed"] = skipped, failed
-    mismatches = []
-    for dataset in args.dataset:
-        sums = {(r["backend"], r["threads"]): r["score_checksum"] for r in rows if r["dataset"] == dataset.name}
-        if len(set(sums.values())) > 1:
-            mismatches.append({"dataset": dataset.name, "checksums": {f"{b}/t{t}": c for (b, t), c in sums.items()}})
-    metadata["score_mismatches"] = mismatches
-    (args.out / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
-    if rows:
-        fields = ["dataset"] + [k for k in rows[0] if k != "dataset"]
-        with (args.out / "results.csv").open("x", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=fields)
-            writer.writeheader()
-            writer.writerows(rows)
+    metadata["complete"] = False
+    save_metadata(args.out, metadata)
+    try:
+        sweep(args, backends, threads, metadata, rows)
+        metadata["complete"] = True
+    except KeyboardInterrupt:
+        print("interrupted; keeping the runs that finished", file=sys.stderr)
+    metadata["score_mismatches"] = mismatches = find_mismatches(args.dataset, rows)
+    save_metadata(args.out, metadata)
     print(f"{len(rows)} runs, {len(skipped)} skipped, {len(failed)} failed -> {args.out}", file=sys.stderr)
     for m in mismatches:
         print(f"SCORE MISMATCH in {m['dataset']}: {m['checksums']}", file=sys.stderr)
+    if not metadata["complete"]:
+        return 130
     return 1 if failed or mismatches else 0
 
 
