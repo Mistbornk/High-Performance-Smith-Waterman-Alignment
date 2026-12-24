@@ -3,6 +3,7 @@
 import csv
 import json
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -77,6 +78,14 @@ class BenchFlow(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("sw-bench:", result.stderr)
 
+    @unittest.skipUnless(pathlib.Path("/dev/full").exists(), "needs /dev/full")
+    def test_sw_bench_reports_failed_writes(self):
+        cmd = [str(BENCH), "--reference", str(self.data / "reference.fa"),
+               "--query", str(self.data / "query.fa"), "--repetitions", "1"]
+        self.assertEqual(run(*cmd, "--results", "/dev/full", check=False).returncode, 1)
+        with open("/dev/full", "w") as full:
+            self.assertEqual(subprocess.run(cmd, stdout=full, stderr=subprocess.DEVNULL).returncode, 1)
+
     def test_score_only_matches_traceback(self):
         sums = set()
         for backend in ("striped", "scalar"):
@@ -112,6 +121,36 @@ class BenchFlow(unittest.TestCase):
         self.assertEqual(meta["score_mismatches"], [])
         self.assertNotEqual(run(sys.executable, SCRIPTS / "run_benchmarks.py", "--bench", BENCH,
                                 "--dataset", self.data, "--out", out, check=False).returncode, 0)
+
+    def test_driver_rejects_datasets_with_the_same_name(self):
+        twin = self.root / "elsewhere" / self.data.name
+        shutil.copytree(self.data, twin)
+        out = self.root / "twins"
+        result = run(sys.executable, SCRIPTS / "run_benchmarks.py", "--bench", BENCH,
+                     "--dataset", self.data, "--dataset", twin, "--out", out, check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("distinct names", result.stderr)
+        self.assertFalse(out.exists())
+
+    def test_interrupted_driver_keeps_finished_runs(self):
+        # Stands in for sw-bench: runs normally with one thread, interrupts the driver with two.
+        fake = self.root / "fake-bench"
+        fake.write_text(f"""#!{sys.executable}
+import os, signal, sys, time
+if sys.argv[sys.argv.index("--threads") + 1] == "2":
+    os.kill(os.getppid(), signal.SIGINT)
+    time.sleep(5)
+os.execv({str(BENCH)!r}, [{str(BENCH)!r}] + sys.argv[1:])
+""")
+        fake.chmod(0o755)
+        out = self.root / "interrupted"
+        result = run(sys.executable, SCRIPTS / "run_benchmarks.py", "--bench", fake,
+                     "--dataset", self.data, "--out", out, "--backends", "striped",
+                     "--threads", "1,2", "--repetitions", "1", check=False)
+        self.assertEqual(result.returncode, 130, result.stderr)
+        rows = list(csv.DictReader((out / "results.csv").open()))
+        self.assertEqual([r["threads"] for r in rows], ["1"])
+        self.assertFalse(json.loads((out / "metadata.json").read_text())["complete"])
 
 
 if __name__ == "__main__":

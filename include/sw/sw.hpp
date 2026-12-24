@@ -158,10 +158,13 @@ class Batch {
 #endif
 
 // Calls body(i) for every i in [0, n) on up to `threads` threads (the caller is one
-// of them), handing out indices in chunks because pair sizes vary. The first
-// exception stops the remaining work and is rethrown.
+// of them). Indices are handed out in chunks because pair sizes vary: up to 16 at a time,
+// fewer when there are few tasks per thread, so a handful of long pairs still spreads out.
+// The first exception stops the remaining work and is rethrown. If the system refuses to
+// start a thread, the ones already running (at least the caller) do all the work.
 template <class Body> void parallel_for(std::size_t n, unsigned threads, Body body) {
-  constexpr std::size_t chunk = 16;
+  const auto count = std::max<std::size_t>(1, std::min<std::size_t>(threads, n));
+  const auto chunk = std::max<std::size_t>(1, std::min<std::size_t>(16, n / (count * 8)));
   std::atomic<std::size_t> next{0};
   std::atomic<bool> stop{false};
   std::exception_ptr error;
@@ -179,9 +182,13 @@ template <class Body> void parallel_for(std::size_t n, unsigned threads, Body bo
       stop = true;
     }
   };
-  const auto count = std::max<std::size_t>(1, std::min<std::size_t>(threads, (n + chunk - 1) / chunk));
   std::vector<std::thread> workers;
-  for (std::size_t i = 1; i < count; ++i) workers.emplace_back(run);
+  try {
+    workers.reserve(count - 1);
+    for (std::size_t i = 1; i < count; ++i) workers.emplace_back(run);
+  } catch (...) {
+    // Unwinding past joinable threads would terminate the process; go on with fewer.
+  }
   run();
   for (auto& worker : workers) worker.join();
   if (error) std::rethrow_exception(error);

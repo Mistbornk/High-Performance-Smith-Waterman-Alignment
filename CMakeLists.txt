@@ -1,6 +1,12 @@
 cmake_minimum_required(VERSION 3.18)
 project(SmithWaterman VERSION 0.2.0 LANGUAGES CXX)
 
+# An unoptimised build makes every benchmark meaningless, so do not default to one.
+if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR AND NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  message(STATUS "CMAKE_BUILD_TYPE not set, using Release")
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Debug, Release, RelWithDebInfo or MinSizeRel" FORCE)
+endif()
+
 option(SW_ENABLE_STRIPED "Build the x86 SSE4.1 striped backend" ON)
 option(SW_ENABLE_CUDA "Build the CUDA backend (needs the CUDA toolkit)" OFF)
 option(SW_BUILD_EXAMPLES "Build the sw-align example" ON)

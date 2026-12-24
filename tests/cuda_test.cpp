@@ -1,5 +1,6 @@
 #include "test.hpp"
 #include <sw/io.hpp>
+#include <cuda_runtime_api.h>
 #include <iostream>
 #include <random>
 #include <vector>
@@ -60,6 +61,16 @@ int main() {
     // Long pairs: many stripes and many prefetch blocks.
     check_workload(sw::Workload(random_set(rng, {5000, 3000, 1}), random_set(rng, {4000, 3001, 7000}),
                                 sw::Pairing::zip), {});
+    // References in every length class, so groups with different scratch sizes run in turn.
+    {
+      std::vector<std::size_t> ref_lengths(60, 200), query_lengths;
+      ref_lengths[7] = 8192, ref_lengths[20] = 8193, ref_lengths[33] = 65536, ref_lengths[41] = 70000;
+      for (int i = 0; i < 60; ++i) query_lengths.push_back(rng() % 200);
+      check_workload(sw::Workload(random_set(rng, ref_lengths), random_set(rng, query_lengths),
+                                  sw::Pairing::zip), {});
+    }
+    check_workload(sw::Workload(random_set(rng, {50, 8193, 0, 300, 70000, 300}),
+                                random_set(rng, {40, 200, 0, 90, 200, 1100}), sw::Pairing::all_vs_all), {});
     // Similar sequences, where long diagonals and gaps dominate.
     const auto base = sw::encode_sequence(std::string(600, 'A') + std::string(300, 'C') + std::string(600, 'G'));
     sw::io::SequenceSet r, q;
@@ -70,6 +81,10 @@ int main() {
 
     sw::cuda::Batch batch(sw::Workload(r, q, sw::Pairing::zip));
     std::vector<std::int32_t> scores;
+    // An earlier failed CUDA call must not be reported as a failure of the next batch.
+    void* too_large = nullptr;
+    CHECK(cudaMalloc(&too_large, std::size_t(1) << 50) != cudaSuccess);
+    batch.score({}, scores);
     expect_throw<std::invalid_argument>([&] { batch.score({1, -4, -1, -6}, scores); });
     expect_throw<std::length_error>([&] { batch.score({1, -4, INT32_MIN, -1}, scores); });
     expect_throw<std::invalid_argument>([&] { batch.score({}, scores, 3); });

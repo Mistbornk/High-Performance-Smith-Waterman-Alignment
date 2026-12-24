@@ -1,3 +1,4 @@
+#include "limits.hpp"
 #include <sw/sw.hpp>
 #include <algorithm>
 #include <cstdint>
@@ -31,16 +32,9 @@ void validate(SequenceView ref, SequenceView query, Scoring p) {
   // merges them, so the CIGAR always replays to the DP score.
   if (p.gap_extend > 0 || p.gap_open > p.gap_extend)
     throw std::invalid_argument("Requires gap_open<=gap_extend<=0");
-  for (auto sequence : {ref, query})
-    for (Base base : sequence)
-      if (base < 0 || base > 4) throw std::invalid_argument("Encoded DNA must contain 0..4");
-  // Every DP value is bounded by (n + m) * max|parameter|; keep it inside int32
-  // with headroom for the neg_inf sentinel arithmetic.
-  const std::int64_t magnitude = std::max({std::int64_t(p.match), -std::int64_t(p.mismatch),
-      -std::int64_t(p.gap_open), -std::int64_t(p.gap_extend), std::int64_t(1)});
-  const auto limit = static_cast<std::size_t>(INT32_MAX / (4 * magnitude));
-  if (ref.size() > limit || query.size() > limit - ref.size())
-    throw std::length_error("Alignment exceeds scalar score range");
+  detail::require_encoded(ref);
+  detail::require_encoded(query);
+  detail::require_int32_scores(ref.size(), query.size(), p, "scalar");
 }
 
 Cigar backtrace(const std::uint8_t* trace, std::size_t i, std::size_t j) {

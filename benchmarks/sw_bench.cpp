@@ -141,6 +141,7 @@ void write_results(const std::string& path, const sw::Workload& workload,
         << workload.queries().name(task.query) << '\t' << results[i].score << '\t'
         << (results[i].cigar.empty() ? "*" : results[i].cigar.to_string()) << '\n';
   }
+  out.close();  // Flush first: a full disk only shows up here.
   if (!out) throw std::runtime_error("failed writing " + path);
 }
 // The CPU backend's align/score pair; false for cuda and unbuilt backends.
@@ -233,7 +234,8 @@ int main(int argc, char** argv) {
               << workload.size() << ',' << workload.cells() << ',' << load_s << ',' << setup_s << ','
               << samples.front() << ',' << median << ',' << samples.back() << ',' << gcups(median)
               << ',' << gcups(samples.front()) << ',' << std::hex << score_checksum(results)
-              << std::dec << '\n';
+              << std::dec << '\n' << std::flush;
+    if (!std::cout) throw std::runtime_error("failed writing the CSV row to stdout");
     return 0;
   } catch (const std::exception& e) {
     std::cerr << "sw-bench: " << e.what() << '\n';
