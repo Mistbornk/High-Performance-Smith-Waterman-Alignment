@@ -39,6 +39,7 @@ int main() {
     expect_throw<std::runtime_error>([] { parse("@q\nACGT\nIIII\n"); });
     expect_throw<std::runtime_error>([] { parse("@q\nACGT\n+\n"); });
     expect_throw<std::runtime_error>([] { sw::io::read_sequences("/nonexistent/x.fa"); });
+    expect_throw<std::runtime_error>([] { sw::io::read_sequences("/"); });  // Opens, but cannot be read.
 
     std::ostringstream out;
     sw::io::write_fasta(out, fasta, 4);

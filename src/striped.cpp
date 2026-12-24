@@ -1,8 +1,8 @@
 // The only translation unit compiled with C++20, -msse4.1 and libsimdpp.
 // Include the kernel in exactly one translation unit: it has non-inline definitions.
 #include "striped/global_alignment.hpp"
+#include "limits.hpp"
 #include <sw/sw.hpp>
-#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 
@@ -18,13 +18,9 @@ void validate(SequenceView ref, SequenceView query, Scoring p) {
     throw std::invalid_argument("Requires match>0, mismatch<=0, gap_open<=gap_extend<0");
   if (p.match + 2 * open > 127 || mismatch > 2 * open)
     throw std::length_error("Scoring exceeds striped byte-difference limits");
-  for (auto sequence : {ref, query})
-    for (Base base : sequence)
-      if (base < 0 || base > 4) throw std::invalid_argument("Encoded DNA must contain 0..4");
-  const std::int64_t magnitude = std::max({std::int64_t(p.match), mismatch, open, extend});
-  const auto limit = static_cast<std::size_t>(INT32_MAX / (4 * magnitude));
-  if (ref.size() > limit || query.size() > limit - ref.size())
-    throw std::length_error("Alignment exceeds striped index/score range");
+  detail::require_encoded(ref);
+  detail::require_encoded(query);
+  detail::require_int32_scores(ref.size(), query.size(), p, "striped");  // Also bounds the kernel's int indices.
 }
 
 GlobalAlignmentStriped<> make_kernel(Scoring p) {

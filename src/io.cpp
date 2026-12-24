@@ -63,6 +63,7 @@ SequenceSet read_sequences(std::istream& input, ReadOptions options) {
   std::size_t number = 0;
   // Skip leading blank lines, then detect the format from the first header.
   while (next_line(input, line, number) && line.empty()) {}
+  if (input.bad()) throw std::runtime_error("I/O error while reading sequences");  // e.g. a directory
   if (line.empty()) return result;
   Sequence sequence;
   if (line[0] == '>') {

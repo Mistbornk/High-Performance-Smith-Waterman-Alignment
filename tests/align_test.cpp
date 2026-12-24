@@ -1,9 +1,11 @@
 #include "test.hpp"
 #include <atomic>
+#include <chrono>
 #include <future>
 #include <iostream>
 #include <random>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -76,6 +78,14 @@ void check_parallel_for() {
       for (auto& hit : hits) CHECK(hit == 1);
     }
   }
+  // A few long tasks must still spread out: each one waits until all four are running.
+  std::atomic<int> running{0};
+  sw::parallel_for(4, 4, [&](std::size_t) {
+    ++running;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (running < 4 && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    CHECK(running == 4);
+  });
   std::atomic<int> calls{0};
   expect_throw<std::runtime_error>([&] {
     sw::parallel_for(10000, 4, [&](std::size_t i) {
@@ -96,6 +106,10 @@ int main() {
     check_backend(scalar, {sw::Scoring{}, {3, -1, -4, -3}, {63, -64, -32, -1},
                            {200, -150, -260, -11}, {2, 0, -3, -3}}, 4242);
     expect_throw<std::invalid_argument>([] { sw::scalar::score({}, {}, {1, -4, -6, 1}); });
+    // Any parameter can overflow the score, also a positive mismatch or a negative match.
+    const auto a3 = sw::encode_sequence("AAA"), c3 = sw::encode_sequence("CCC");
+    expect_throw<std::length_error>([&] { sw::scalar::score(a3, c3, {1, 2000000000, -6, -1}); });
+    expect_throw<std::length_error>([&] { sw::scalar::align(a3, a3, {-2000000000, -4, -6, -1}); });
 #if SW_HAVE_STRIPED
     const test::Backend striped{"striped", sw::striped::score, sw::striped::align};
     check_backend(striped, {sw::Scoring{}, {3, -1, -4, -3}, {10, -15, -30, -5}, {63, -64, -32, -1}}, 787);
